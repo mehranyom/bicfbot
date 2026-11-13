@@ -109,20 +109,24 @@ const bot = new TelegramBot(TELEGRAM_TOKEN, { polling: true });
 bot.setMyCommands([
     { command: 'status', description: '⚙️ View current settings & control panel' },
     { command: 'booknow', description: '🚀 Run the booking job right now' },
+    { command: 'setslots', description: '🕒 Manage slots interactively with buttons' },
+    { command: 'settimes', description: '⏰ Choose login & booking times with buttons' },
     { command: 'toggle', description: '📅 Enable/disable daily 07:00 auto-booking' },
     { command: 'dryrun', description: '🧪 Toggle dry-run test mode ON/OFF' },
     { command: 'logs', description: '📋 View recent activity logs' },
-    { command: 'setslots', description: '🕒 Set slots (e.g. /setslots 13:00 1, 14:00 6)' },
-    { command: 'settimes', description: '⏰ Set times (e.g. /settimes 06:55 07:00)' },
-    { command: 'setcreds', description: '🔐 Set UniMi login (/setcreds email pass)' }
+    { command: 'setcreds', description: '🔐 Set UniMi login' }
 ]).catch(err => console.error('Failed to set bot commands:', err.message));
+
+// Track interactive wizard state per chat (e.g., pending slot start time or credential input)
+const userSession = {};
 
 // Persistent bottom reply keyboard so you can tap buttons instead of typing
 const MAIN_REPLY_KEYBOARD = {
     keyboard: [
         [{ text: '🚀 Book Now' }, { text: '⚙️ Status' }],
+        [{ text: '🕒 Manage Slots' }, { text: '⏰ Schedule Times' }],
         [{ text: '📅 Toggle Auto-Book' }, { text: '🧪 Toggle Dry Run' }],
-        [{ text: '📋 View Logs' }]
+        [{ text: '🔐 Set Credentials' }, { text: '📋 View Logs' }]
     ],
     resize_keyboard: true,
     is_persistent: true
@@ -137,13 +141,164 @@ function getInlineControlKeyboard() {
                 { text: '🔄 Refresh Status', callback_data: 'cmd_status' }
             ],
             [
+                { text: '🕒 Manage Slots', callback_data: 'menu_slots' },
+                { text: '⏰ Schedule Times', callback_data: 'menu_times' }
+            ],
+            [
                 { text: state.enabled ? '🟢 Auto-Book: ON' : '🔴 Auto-Book: OFF', callback_data: 'cmd_toggle' },
                 { text: state.dryRun ? '🧪 Dry Run: ON' : '🚀 Mode: LIVE', callback_data: 'cmd_dryrun' }
             ],
             [
-                { text: '📋 View Activity Logs', callback_data: 'cmd_logs' }
+                { text: '🔐 Set Credentials', callback_data: 'menu_creds' },
+                { text: '📋 Activity Logs', callback_data: 'cmd_logs' }
             ]
         ]
+    };
+}
+
+// Interactive Slot Manager Keyboard
+function buildSlotsMenuPayload() {
+    const slotLines = state.slots.length
+        ? state.slots.map((s, idx) => `${idx + 1}. 🕒 *${s.start}* for *${s.hours}h*`).join('\n')
+        : '_No slots configured! Add one below._';
+
+    const text =
+        `🕒 *Interactive Slot Manager*\n\n` +
+        `*Current Slots to Book:*\n${slotLines}\n\n` +
+        `Tap a ❌ button below to remove a slot, or tap *➕ Add New Slot* to pick a start time and duration:`;
+
+    const rows = state.slots.map((s, idx) => ([
+        { text: `❌ Remove #${idx + 1}: ${s.start} (${s.hours}h)`, callback_data: `slot_del_${idx}` }
+    ]));
+
+    rows.push([
+        { text: '➕ Add New Slot', callback_data: 'slot_add_start' },
+        { text: '🔄 Reset to Default', callback_data: 'slot_reset' }
+    ]);
+    rows.push([
+        { text: '⬅️ Back to Control Panel', callback_data: 'cmd_status' }
+    ]);
+
+    return { text, reply_markup: { inline_keyboard: rows } };
+}
+
+// Grid of library start times (08:30 to 19:30)
+function buildSlotStartPickerPayload() {
+    const times = [
+        '08:30', '09:00', '09:30', '10:00',
+        '10:30', '11:00', '11:30', '12:00',
+        '12:30', '13:00', '13:30', '14:00',
+        '14:30', '15:00', '15:30', '16:00',
+        '16:30', '17:00', '17:30', '18:00',
+        '18:30', '19:00', '19:30', '20:00'
+    ];
+
+    const rows = [];
+    for (let i = 0; i < times.length; i += 4) {
+        rows.push(
+            times.slice(i, i + 4).map(t => ({
+                text: `🕒 ${t}`,
+                callback_data: `slot_pick_time_${t}`
+            }))
+        );
+    }
+    rows.push([{ text: '⬅️ Cancel', callback_data: 'menu_slots' }]);
+
+    return {
+        text: `🕒 *Step 1 of 2: Choose Slot Start Time*\n\nTap the time you want your reservation to start:`,
+        reply_markup: { inline_keyboard: rows }
+    };
+}
+
+// Grid of durations (1h to 10h)
+function buildSlotHoursPickerPayload(chosenStart) {
+    const hours = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    const rows = [];
+    for (let i = 0; i < hours.length; i += 5) {
+        rows.push(
+            hours.slice(i, i + 5).map(h => ({
+                text: `⏳ ${h}h`,
+                callback_data: `slot_pick_hr_${h}`
+            }))
+        );
+    }
+    rows.push([{ text: '⬅️ Back to Start Times', callback_data: 'slot_add_start' }]);
+
+    return {
+        text: `⏳ *Step 2 of 2: Choose Duration*\n\nStart time selected: *${chosenStart}*\nHow many hours do you want to book?`,
+        reply_markup: { inline_keyboard: rows }
+    };
+}
+
+// Interactive Schedule Times Menu (OpenAt & BookAt)
+function buildTimesMenuPayload() {
+    const text =
+        `⏰ *Schedule Times Manager (Italian Time)*\n\n` +
+        `• *1. Warm-up & Login Time:* \`${state.openAt}\`\n` +
+        `  _(When the bot opens Chrome and logs in to UniMi)_\n\n` +
+        `• *2. Start Booking Time:* \`${state.bookAt}\`\n` +
+        `  _(When the bot reloads the calendar & grabs your seat)_\n\n` +
+        `Tap a button below to choose a new time from a list:`;
+
+    const openOptions = ['06:50', '06:55', '06:58', '06:59'];
+    const bookOptions = ['07:00', '07:01', '07:05', '07:15'];
+
+    const rows = [
+        openOptions.map(t => ({
+            text: `${state.openAt === t ? '✅ ' : ''}Login ${t}`,
+            callback_data: `time_set_open_${t}`
+        })),
+        bookOptions.map(t => ({
+            text: `${state.bookAt === t ? '✅ ' : ''}Book ${t}`,
+            callback_data: `time_set_book_${t}`
+        })),
+        [
+            { text: '🔍 More Login Times...', callback_data: 'time_more_open' },
+            { text: '🔍 More Book Times...', callback_data: 'time_more_book' }
+        ],
+        [
+            { text: '🔄 Reset to 06:55 & 07:00', callback_data: 'time_reset' }
+        ],
+        [
+            { text: '⬅️ Back to Control Panel', callback_data: 'cmd_status' }
+        ]
+    ];
+
+    return { text, reply_markup: { inline_keyboard: rows } };
+}
+
+function buildExtendedTimePicker(type) {
+    const isLogin = type === 'open';
+    const presets = isLogin
+        ? [
+            '06:30', '06:40', '06:45', '06:50',
+            '06:52', '06:54', '06:55', '06:56',
+            '06:57', '06:58', '06:59', '07:00',
+            '07:25', '07:55', '08:25', '08:55'
+        ]
+        : [
+            '06:59', '07:00', '07:01', '07:02',
+            '07:03', '07:05', '07:10', '07:15',
+            '07:30', '08:00', '08:30', '09:00'
+        ];
+
+    const currentVal = isLogin ? state.openAt : state.bookAt;
+    const rows = [];
+    for (let i = 0; i < presets.length; i += 4) {
+        rows.push(
+            presets.slice(i, i + 4).map(t => ({
+                text: `${currentVal === t ? '✅ ' : ''}${t}`,
+                callback_data: `time_set_${isLogin ? 'open' : 'book'}_${t}`
+            }))
+        );
+    }
+    rows.push([{ text: '⬅️ Back to Schedule Menu', callback_data: 'menu_times' }]);
+
+    return {
+        text: isLogin
+            ? `⏰ *Choose Warm-up & Login Time*\nCurrent: \`${state.openAt}\``
+            : `⏰ *Choose Start Booking Time*\nCurrent: \`${state.bookAt}\``,
+        reply_markup: { inline_keyboard: rows }
     };
 }
 
@@ -571,6 +726,118 @@ cron.schedule('* * * * *', () => {
 // 5. HELPER FUNCTIONS FOR GUI RESPONSES
 // ============================================================================
 
+function parseAndSaveSlots(chatId, raw) {
+    const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
+    const parsedSlots = [];
+
+    for (const part of parts) {
+        const m = part.match(/^(\d{1,2}:\d{2})\s+(\d+)$/);
+        if (m) {
+            const [h, min] = m[1].split(':');
+            parsedSlots.push({ start: `${h.padStart(2, '0')}:${min}`, hours: Number(m[2]) });
+        }
+    }
+
+    if (!parsedSlots.length) {
+        bot.sendMessage(
+            chatId,
+            `⚠️ Invalid format. Please send your slots like this:\n\`13:00 1, 14:00 6\``,
+            { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
+        );
+        return false;
+    }
+
+    state.slots = parsedSlots;
+    saveConfig(state);
+
+    const formatted = state.slots.map(s => `${s.start} for ${s.hours}h`).join(', ');
+    bot.sendMessage(chatId, `✅ Slots updated:\n\`${formatted}\``, {
+        parse_mode: 'Markdown',
+        reply_markup: MAIN_REPLY_KEYBOARD
+    });
+    return true;
+}
+
+function parseAndSaveTimes(chatId, raw) {
+    const m = raw.trim().match(/^(\d{1,2}:\d{2})\s+(\d{1,2}:\d{2})$/);
+    if (!m) {
+        bot.sendMessage(
+            chatId,
+            `⚠️ Invalid format. Please send OpenTime and BookTime separated by a space, like this:\n\`06:55 07:00\``,
+            { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
+        );
+        return false;
+    }
+    const fmt = (t) => {
+        const [h, min] = t.split(':');
+        return `${h.padStart(2, '0')}:${min}`;
+    };
+    state.openAt = fmt(m[1]);
+    state.bookAt = fmt(m[2]);
+    saveConfig(state);
+    bot.sendMessage(
+        chatId,
+        `⏰ Schedule updated:\n• Open & Log in at: \`${state.openAt}\`\n• Book at: \`${state.bookAt}\` (Europe/Rome)`,
+        { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
+    );
+    return true;
+}
+
+function parseAndSaveCreds(chatId, messageId, raw) {
+    const m = raw.trim().match(/^(\S+)\s+(.+)$/);
+    if (!m) {
+        bot.sendMessage(
+            chatId,
+            `⚠️ Invalid format. Please send your UniMi email and password separated by a space:\n\`name.surname@studenti.unimi.it yourpassword\``,
+            { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
+        );
+        return false;
+    }
+    state.chatId = String(chatId);
+    state.user = m[1].trim();
+    state.pass = m[2].trim();
+    saveConfig(state);
+
+    if (messageId) {
+        bot.deleteMessage(chatId, messageId).catch(() => {});
+    }
+
+    bot.sendMessage(
+        chatId,
+        `✅ UniMi credentials saved for \`${state.user}\`.\n_(Your password message was deleted for privacy)_`,
+        { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
+    );
+    return true;
+}
+
+function promptForSlots(chatId) {
+    pendingInput[chatId] = 'slots';
+    const current = state.slots.map(s => `${s.start} ${s.hours}`).join(', ');
+    bot.sendMessage(
+        chatId,
+        `🕒 *Change Booking Slots*\n\nCurrent slots: \`${current}\`\n\nReply with your new slots in the format \`HH:MM hours\` (separated by commas if multiple).\nExample:\n\`13:00 1, 14:00 6\`\n\n_(Or send /cancel to abort)_`,
+        { parse_mode: 'Markdown' }
+    );
+}
+
+function promptForTimes(chatId) {
+    pendingInput[chatId] = 'times';
+    bot.sendMessage(
+        chatId,
+        `⏰ *Change Daily Schedule*\n\nCurrent schedule: Open at \`${state.openAt}\`, Book at \`${state.bookAt}\`\n\nReply with the new *Open Time* and *Book Time* separated by a space.\nExample:\n\`06:55 07:00\`\n\n_(Or send /cancel to abort)_`,
+        { parse_mode: 'Markdown' }
+    );
+}
+
+function promptForCreds(chatId) {
+    pendingInput[chatId] = 'creds';
+    bot.sendMessage(
+        chatId,
+        `🔐 *Set UniMi Credentials*\n\nReply with your UniMi email and password separated by a space.\nExample:\n\`name.surname@studenti.unimi.it mypassword123\`\n\n_(Your message will be automatically deleted right after saving, or send /cancel to abort)_`,
+        { parse_mode: 'Markdown' }
+    );
+}
+
 function buildStatusText() {
     const slotList = state.slots.map(s => `• \`${s.start}\` for \`${s.hours}h\``).join('\n');
     return (
@@ -608,7 +875,8 @@ function sendLogs(chatId) {
 // 6. TELEGRAM COMMANDS & GUI BUTTON HANDLERS
 // ============================================================================
 
-bot.onText(/\/start/, (msg) => {
+bot.onText(/^\/start/, (msg) => {
+    delete pendingInput[msg.chat.id];
     state.chatId = String(msg.chat.id);
     saveConfig(state);
 
@@ -626,14 +894,40 @@ bot.onText(/\/start/, (msg) => {
     });
 });
 
-// Handle bottom Reply Keyboard button taps
+// Handle bottom Reply Keyboard button taps & interactive credential reply
 bot.on('message', (msg) => {
     if (!msg.text || msg.text.startsWith('/')) return;
 
     const chatId = msg.chat.id;
     state.chatId = String(chatId);
+    const text = msg.text.trim();
 
-    switch (msg.text.trim()) {
+    // Check if the user is replying with credentials after tapping "🔐 Set Credentials"
+    if (userSession[chatId]?.awaitingCreds && !['🚀 Book Now', '⚙️ Status', '🕒 Manage Slots', '⏰ Schedule Times', '📅 Toggle Auto-Book', '🧪 Toggle Dry Run', '🔐 Set Credentials', '📋 View Logs'].includes(text)) {
+        const parts = text.split(/\s+/);
+        if (parts.length >= 2 && parts[0].includes('@')) {
+            state.user = parts[0].trim();
+            state.pass = parts.slice(1).join(' ').trim();
+            saveConfig(state);
+            delete userSession[chatId].awaitingCreds;
+            bot.deleteMessage(chatId, msg.message_id).catch(() => {});
+            bot.sendMessage(
+                chatId,
+                `✅ UniMi credentials saved for \`${state.user}\`!\n_(Your message was automatically deleted for privacy)_`,
+                { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
+            );
+            return;
+        } else {
+            bot.sendMessage(
+                chatId,
+                `⚠️ Please send your email and password separated by a space, like this:\n\`name.surname@studenti.unimi.it mypassword\``,
+                { parse_mode: 'Markdown' }
+            );
+            return;
+        }
+    }
+
+    switch (text) {
         case '🚀 Book Now':
             saveConfig(state);
             startJob('manual');
@@ -641,6 +935,22 @@ bot.on('message', (msg) => {
         case '⚙️ Status':
             sendStatusPanel(chatId);
             break;
+        case '🕒 Manage Slots': {
+            const payload = buildSlotsMenuPayload();
+            bot.sendMessage(chatId, payload.text, {
+                parse_mode: 'Markdown',
+                reply_markup: payload.reply_markup
+            });
+            break;
+        }
+        case '⏰ Schedule Times': {
+            const payload = buildTimesMenuPayload();
+            bot.sendMessage(chatId, payload.text, {
+                parse_mode: 'Markdown',
+                reply_markup: payload.reply_markup
+            });
+            break;
+        }
         case '📅 Toggle Auto-Book':
             state.enabled = !state.enabled;
             saveConfig(state);
@@ -659,71 +969,211 @@ bot.on('message', (msg) => {
                 { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
             );
             break;
+        case '🔐 Set Credentials':
+            userSession[chatId] = { ...userSession[chatId], awaitingCreds: true };
+            bot.sendMessage(
+                chatId,
+                `🔐 *Set UniMi Credentials*\n\nReply to this message with your UniMi email and password separated by a space:\n\`name.surname@studenti.unimi.it yourpassword\`\n\n_(Your message will be deleted immediately after saving)_`,
+                { parse_mode: 'Markdown' }
+            );
+            break;
         case '📋 View Logs':
             sendLogs(chatId);
             break;
     }
 });
 
-// Handle Inline Button clicks on the Status Card
+// Handle Inline Button clicks (Status card, Slot Picker, and Schedule Time Picker)
 bot.on('callback_query', async (query) => {
     const chatId = query.message.chat.id;
     const messageId = query.message.message_id;
+    const data = query.data;
     state.chatId = String(chatId);
 
-    if (query.data === 'cmd_booknow') {
+    const editPanel = (payload) => {
+        bot.editMessageText(payload.text, {
+            chat_id: chatId,
+            message_id: messageId,
+            parse_mode: 'Markdown',
+            reply_markup: payload.reply_markup
+        }).catch(() => {});
+    };
+
+    // --- Main Control Actions ---
+    if (data === 'cmd_booknow') {
         await bot.answerCallbackQuery(query.id, { text: '🚀 Starting booking job...' });
         startJob('manual');
         return;
     }
+    if (data === 'cmd_logs') {
+        await bot.answerCallbackQuery(query.id);
+        sendLogs(chatId);
+        return;
+    }
+    if (data === 'menu_creds') {
+        userSession[chatId] = { ...userSession[chatId], awaitingCreds: true };
+        await bot.answerCallbackQuery(query.id);
+        bot.sendMessage(
+            chatId,
+            `🔐 *Set UniMi Credentials*\n\nSend your UniMi email and password separated by a space:\n\`name.surname@studenti.unimi.it yourpassword\``,
+            { parse_mode: 'Markdown' }
+        );
+        return;
+    }
 
-    if (query.data === 'cmd_toggle') {
+    // --- Interactive Slot Manager ---
+    if (data === 'menu_slots') {
+        await bot.answerCallbackQuery(query.id);
+        editPanel(buildSlotsMenuPayload());
+        return;
+    }
+    if (data.startsWith('slot_del_')) {
+        const idx = Number(data.replace('slot_del_', ''));
+        if (!Number.isNaN(idx) && state.slots[idx]) {
+            const removed = state.slots.splice(idx, 1)[0];
+            saveConfig(state);
+            await bot.answerCallbackQuery(query.id, { text: `Removed ${removed.start} (${removed.hours}h)` });
+        }
+        editPanel(buildSlotsMenuPayload());
+        return;
+    }
+    if (data === 'slot_reset') {
+        state.slots = [
+            { start: '13:00', hours: 1 },
+            { start: '14:00', hours: 6 }
+        ];
+        saveConfig(state);
+        await bot.answerCallbackQuery(query.id, { text: 'Slots reset to defaults!' });
+        editPanel(buildSlotsMenuPayload());
+        return;
+    }
+    if (data === 'slot_add_start') {
+        await bot.answerCallbackQuery(query.id);
+        editPanel(buildSlotStartPickerPayload());
+        return;
+    }
+    if (data.startsWith('slot_pick_time_')) {
+        const chosenStart = data.replace('slot_pick_time_', '');
+        userSession[chatId] = { ...userSession[chatId], pendingSlotStart: chosenStart };
+        await bot.answerCallbackQuery(query.id, { text: `Start time: ${chosenStart}` });
+        editPanel(buildSlotHoursPickerPayload(chosenStart));
+        return;
+    }
+    if (data.startsWith('slot_pick_hr_')) {
+        const hours = Number(data.replace('slot_pick_hr_', ''));
+        const start = userSession[chatId]?.pendingSlotStart || '14:00';
+        state.slots.push({ start, hours });
+        saveConfig(state);
+        await bot.answerCallbackQuery(query.id, { text: `✅ Added ${start} for ${hours}h!` });
+        editPanel(buildSlotsMenuPayload());
+        return;
+    }
+
+    // --- Interactive Schedule Times Manager ---
+    if (data === 'menu_times') {
+        await bot.answerCallbackQuery(query.id);
+        editPanel(buildTimesMenuPayload());
+        return;
+    }
+    if (data === 'time_more_open') {
+        await bot.answerCallbackQuery(query.id);
+        editPanel(buildExtendedTimePicker('open'));
+        return;
+    }
+    if (data === 'time_more_book') {
+        await bot.answerCallbackQuery(query.id);
+        editPanel(buildExtendedTimePicker('book'));
+        return;
+    }
+    if (data.startsWith('time_set_open_')) {
+        state.openAt = data.replace('time_set_open_', '');
+        saveConfig(state);
+        await bot.answerCallbackQuery(query.id, { text: `⏰ Login time set to ${state.openAt}` });
+        editPanel(buildTimesMenuPayload());
+        return;
+    }
+    if (data.startsWith('time_set_book_')) {
+        state.bookAt = data.replace('time_set_book_', '');
+        saveConfig(state);
+        await bot.answerCallbackQuery(query.id, { text: `⏰ Booking time set to ${state.bookAt}` });
+        editPanel(buildTimesMenuPayload());
+        return;
+    }
+    if (data === 'time_reset') {
+        state.openAt = '06:55';
+        state.bookAt = '07:00';
+        saveConfig(state);
+        await bot.answerCallbackQuery(query.id, { text: 'Reset to 06:55 & 07:00!' });
+        editPanel(buildTimesMenuPayload());
+        return;
+    }
+
+    // --- Status Toggles ---
+    if (data === 'cmd_toggle') {
         state.enabled = !state.enabled;
         saveConfig(state);
         await bot.answerCallbackQuery(query.id, {
             text: `Auto-Book: ${state.enabled ? 'ENABLED' : 'DISABLED'}`
         });
-    } else if (query.data === 'cmd_dryrun') {
+    } else if (data === 'cmd_dryrun') {
         state.dryRun = !state.dryRun;
         saveConfig(state);
         await bot.answerCallbackQuery(query.id, {
             text: `Dry Run: ${state.dryRun ? 'ON' : 'OFF (Live)'}`
         });
-    } else if (query.data === 'cmd_status') {
-        await bot.answerCallbackQuery(query.id, { text: 'Status refreshed!' });
-    } else if (query.data === 'cmd_logs') {
-        await bot.answerCallbackQuery(query.id);
-        sendLogs(chatId);
-        return;
+    } else if (data === 'cmd_status') {
+        await bot.answerCallbackQuery(query.id, { text: 'Control Panel updated!' });
     }
 
     // Update the inline status message in-place
-    bot.editMessageText(buildStatusText(), {
-        chat_id: chatId,
-        message_id: messageId,
-        parse_mode: 'Markdown',
+    editPanel({
+        text: buildStatusText(),
         reply_markup: getInlineControlKeyboard()
-    }).catch(() => {});
+    });
 });
 
-// /setcreds name.surname@studenti.unimi.it password
-bot.onText(/\/setcreds (\S+)\s+(.+)/, (msg, match) => {
-    state.chatId = String(msg.chat.id);
+// /setcreds (works both when tapped bare from the Menu or with arguments)
+bot.onText(/^\/setcreds(?:\s+(\S+)\s+(.+))?$/, (msg, match) => {
+    const chatId = msg.chat.id;
+    state.chatId = String(chatId);
+
+    if (!match[1] || !match[2]) {
+        userSession[chatId] = { ...userSession[chatId], awaitingCreds: true };
+        bot.sendMessage(
+            chatId,
+            `🔐 *Set UniMi Credentials*\n\nReply with your UniMi email and password separated by a space:\n\`name.surname@studenti.unimi.it yourpassword\``,
+            { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
+        );
+        return;
+    }
+
     state.user = match[1].trim();
     state.pass = match[2].trim();
     saveConfig(state);
 
-    bot.deleteMessage(msg.chat.id, msg.message_id).catch(() => {});
+    bot.deleteMessage(chatId, msg.message_id).catch(() => {});
 
     bot.sendMessage(
-        msg.chat.id,
+        chatId,
         `✅ UniMi credentials saved for \`${state.user}\`.\n_(Your password message was deleted for privacy)_`,
         { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
     );
 });
 
-// /setslots 13:00 1, 14:00 6
-bot.onText(/\/setslots (.+)/, (msg, match) => {
+// /setslots (opens interactive button picker when tapped from Menu, or parses text if provided)
+bot.onText(/^\/setslots(?:\s+(.+))?$/, (msg, match) => {
+    const chatId = msg.chat.id;
+    state.chatId = String(chatId);
+
+    if (!match[1]) {
+        const payload = buildSlotsMenuPayload();
+        bot.sendMessage(chatId, payload.text, {
+            parse_mode: 'Markdown',
+            reply_markup: payload.reply_markup
+        });
+        return;
+    }
+
     const raw = match[1];
     const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
     const parsedSlots = [];
@@ -736,34 +1186,47 @@ bot.onText(/\/setslots (.+)/, (msg, match) => {
     }
 
     if (!parsedSlots.length) {
-        bot.sendMessage(
-            msg.chat.id,
-            `⚠️ Invalid format. Use:\n\`/setslots 13:00 1, 14:00 6\``,
-            { parse_mode: 'Markdown' }
-        );
+        const payload = buildSlotsMenuPayload();
+        bot.sendMessage(chatId, payload.text, {
+            parse_mode: 'Markdown',
+            reply_markup: payload.reply_markup
+        });
         return;
     }
 
     state.slots = parsedSlots;
     saveConfig(state);
 
-    const formatted = state.slots.map(s => `${s.start} for ${s.hours}h`).join(', ');
-    bot.sendMessage(msg.chat.id, `✅ Slots updated:\n\`${formatted}\``, {
+    const payload = buildSlotsMenuPayload();
+    bot.sendMessage(chatId, `✅ *Slots Updated!*\n\n` + payload.text, {
         parse_mode: 'Markdown',
-        reply_markup: MAIN_REPLY_KEYBOARD
+        reply_markup: payload.reply_markup
     });
 });
 
-// /settimes 06:55 07:00
-bot.onText(/\/settimes (\d{2}:\d{2})\s+(\d{2}:\d{2})/, (msg, match) => {
+// /settimes (opens interactive button picker when tapped from Menu, or parses text if provided)
+bot.onText(/^\/settimes(?:\s+(\d{2}:\d{2})\s+(\d{2}:\d{2}))?$/, (msg, match) => {
+    const chatId = msg.chat.id;
+    state.chatId = String(chatId);
+
+    if (!match[1] || !match[2]) {
+        const payload = buildTimesMenuPayload();
+        bot.sendMessage(chatId, payload.text, {
+            parse_mode: 'Markdown',
+            reply_markup: payload.reply_markup
+        });
+        return;
+    }
+
     state.openAt = match[1];
     state.bookAt = match[2];
     saveConfig(state);
-    bot.sendMessage(
-        msg.chat.id,
-        `⏰ Schedule updated:\n• Open & Log in at: \`${state.openAt}\`\n• Book at: \`${state.bookAt}\` (Europe/Rome)`,
-        { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
-    );
+
+    const payload = buildTimesMenuPayload();
+    bot.sendMessage(chatId, `✅ *Schedule Updated!*\n\n` + payload.text, {
+        parse_mode: 'Markdown',
+        reply_markup: payload.reply_markup
+    });
 });
 
 // /dryrun
