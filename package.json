@@ -1,0 +1,15 @@
+{
+"name": "bicf-telegram-booker",
+"version": "1.0.0",
+"description": "UniMi BICF Library Seat Booker Telegram Bot",
+"main": "bot.js",
+"scripts": {
+"start": "node bot.js"
+},
+"dependencies": {
+"dotenv": "^16.4.5",
+"node-cron": "^3.0.3",
+"node-telegram-bot-api": "^0.66.0",
+"puppeteer": "^22.10.0"
+}
+}
