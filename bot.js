@@ -105,7 +105,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN || 'YOUR_TELEGRAM_BOT_TOKEN';
 const bot = new TelegramBot(TELEGRAM_TOKEN, { polling: true });
 
-// Automatically register the slash command menu in Telegram on startup
+// Automatically register the slash command menu in Telegram on startup (no BotFather needed!)
 bot.setMyCommands([
     { command: 'status', description: '⚙️ View current settings & control panel' },
     { command: 'booknow', description: '🚀 Run the booking job right now' },
@@ -182,7 +182,7 @@ function buildSlotsMenuPayload() {
     return { text, reply_markup: { inline_keyboard: rows } };
 }
 
-// Grid of library start times (08:30 to 19:30)
+// Grid of library start times (08:30 to 20:00)
 function buildSlotStartPickerPayload() {
     const times = [
         '08:30', '09:00', '09:30', '10:00',
@@ -332,7 +332,7 @@ async function startJob(reason = 'manual') {
     }
 
     if (!state.user || !state.pass) {
-        await notifyUser('⚠️ UniMi credentials are not set! Send:\n`/setcreds name.surname@studenti.unimi.it yourpassword`');
+        await notifyUser('⚠️ UniMi credentials are not set! Tap *🔐 Set Credentials* or send:\n`/setcreds name.surname@studenti.unimi.it yourpassword`');
         return;
     }
 
@@ -726,118 +726,6 @@ cron.schedule('* * * * *', () => {
 // 5. HELPER FUNCTIONS FOR GUI RESPONSES
 // ============================================================================
 
-function parseAndSaveSlots(chatId, raw) {
-    const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
-    const parsedSlots = [];
-
-    for (const part of parts) {
-        const m = part.match(/^(\d{1,2}:\d{2})\s+(\d+)$/);
-        if (m) {
-            const [h, min] = m[1].split(':');
-            parsedSlots.push({ start: `${h.padStart(2, '0')}:${min}`, hours: Number(m[2]) });
-        }
-    }
-
-    if (!parsedSlots.length) {
-        bot.sendMessage(
-            chatId,
-            `⚠️ Invalid format. Please send your slots like this:\n\`13:00 1, 14:00 6\``,
-            { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
-        );
-        return false;
-    }
-
-    state.slots = parsedSlots;
-    saveConfig(state);
-
-    const formatted = state.slots.map(s => `${s.start} for ${s.hours}h`).join(', ');
-    bot.sendMessage(chatId, `✅ Slots updated:\n\`${formatted}\``, {
-        parse_mode: 'Markdown',
-        reply_markup: MAIN_REPLY_KEYBOARD
-    });
-    return true;
-}
-
-function parseAndSaveTimes(chatId, raw) {
-    const m = raw.trim().match(/^(\d{1,2}:\d{2})\s+(\d{1,2}:\d{2})$/);
-    if (!m) {
-        bot.sendMessage(
-            chatId,
-            `⚠️ Invalid format. Please send OpenTime and BookTime separated by a space, like this:\n\`06:55 07:00\``,
-            { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
-        );
-        return false;
-    }
-    const fmt = (t) => {
-        const [h, min] = t.split(':');
-        return `${h.padStart(2, '0')}:${min}`;
-    };
-    state.openAt = fmt(m[1]);
-    state.bookAt = fmt(m[2]);
-    saveConfig(state);
-    bot.sendMessage(
-        chatId,
-        `⏰ Schedule updated:\n• Open & Log in at: \`${state.openAt}\`\n• Book at: \`${state.bookAt}\` (Europe/Rome)`,
-        { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
-    );
-    return true;
-}
-
-function parseAndSaveCreds(chatId, messageId, raw) {
-    const m = raw.trim().match(/^(\S+)\s+(.+)$/);
-    if (!m) {
-        bot.sendMessage(
-            chatId,
-            `⚠️ Invalid format. Please send your UniMi email and password separated by a space:\n\`name.surname@studenti.unimi.it yourpassword\``,
-            { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
-        );
-        return false;
-    }
-    state.chatId = String(chatId);
-    state.user = m[1].trim();
-    state.pass = m[2].trim();
-    saveConfig(state);
-
-    if (messageId) {
-        bot.deleteMessage(chatId, messageId).catch(() => {});
-    }
-
-    bot.sendMessage(
-        chatId,
-        `✅ UniMi credentials saved for \`${state.user}\`.\n_(Your password message was deleted for privacy)_`,
-        { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
-    );
-    return true;
-}
-
-function promptForSlots(chatId) {
-    pendingInput[chatId] = 'slots';
-    const current = state.slots.map(s => `${s.start} ${s.hours}`).join(', ');
-    bot.sendMessage(
-        chatId,
-        `🕒 *Change Booking Slots*\n\nCurrent slots: \`${current}\`\n\nReply with your new slots in the format \`HH:MM hours\` (separated by commas if multiple).\nExample:\n\`13:00 1, 14:00 6\`\n\n_(Or send /cancel to abort)_`,
-        { parse_mode: 'Markdown' }
-    );
-}
-
-function promptForTimes(chatId) {
-    pendingInput[chatId] = 'times';
-    bot.sendMessage(
-        chatId,
-        `⏰ *Change Daily Schedule*\n\nCurrent schedule: Open at \`${state.openAt}\`, Book at \`${state.bookAt}\`\n\nReply with the new *Open Time* and *Book Time* separated by a space.\nExample:\n\`06:55 07:00\`\n\n_(Or send /cancel to abort)_`,
-        { parse_mode: 'Markdown' }
-    );
-}
-
-function promptForCreds(chatId) {
-    pendingInput[chatId] = 'creds';
-    bot.sendMessage(
-        chatId,
-        `🔐 *Set UniMi Credentials*\n\nReply with your UniMi email and password separated by a space.\nExample:\n\`name.surname@studenti.unimi.it mypassword123\`\n\n_(Your message will be automatically deleted right after saving, or send /cancel to abort)_`,
-        { parse_mode: 'Markdown' }
-    );
-}
-
 function buildStatusText() {
     const slotList = state.slots.map(s => `• \`${s.start}\` for \`${s.hours}h\``).join('\n');
     return (
@@ -876,7 +764,7 @@ function sendLogs(chatId) {
 // ============================================================================
 
 bot.onText(/^\/start/, (msg) => {
-    delete pendingInput[msg.chat.id];
+    delete userSession[msg.chat.id];
     state.chatId = String(msg.chat.id);
     saveConfig(state);
 
