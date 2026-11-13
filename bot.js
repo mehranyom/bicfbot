@@ -1,5 +1,5 @@
 /**
- * BICF Seat Booker (UniMi) — Cloud Telegram Bot Edition
+ * BICF Seat Booker (UniMi) — Cloud Telegram Bot Edition (with Interactive GUI Buttons)
  * 
  * Exact port of your Chrome Extension (background.js + content.js + options.js)
  * into a 24/7 cloud-ready Node.js Telegram Bot using Puppeteer.
@@ -99,11 +99,53 @@ const atTimeMs = (hmString) => {
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 // ============================================================================
-// 2. TELEGRAM BOT SETUP
+// 2. TELEGRAM BOT SETUP & AUTOMATIC GUI MENU REGISTRATION
 // ============================================================================
 
 const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN || 'YOUR_TELEGRAM_BOT_TOKEN';
 const bot = new TelegramBot(TELEGRAM_TOKEN, { polling: true });
+
+// Automatically register the slash command menu in Telegram on startup
+bot.setMyCommands([
+    { command: 'status', description: '⚙️ View current settings & control panel' },
+    { command: 'booknow', description: '🚀 Run the booking job right now' },
+    { command: 'toggle', description: '📅 Enable/disable daily 07:00 auto-booking' },
+    { command: 'dryrun', description: '🧪 Toggle dry-run test mode ON/OFF' },
+    { command: 'logs', description: '📋 View recent activity logs' },
+    { command: 'setslots', description: '🕒 Set slots (e.g. /setslots 13:00 1, 14:00 6)' },
+    { command: 'settimes', description: '⏰ Set times (e.g. /settimes 06:55 07:00)' },
+    { command: 'setcreds', description: '🔐 Set UniMi login (/setcreds email pass)' }
+]).catch(err => console.error('Failed to set bot commands:', err.message));
+
+// Persistent bottom reply keyboard so you can tap buttons instead of typing
+const MAIN_REPLY_KEYBOARD = {
+    keyboard: [
+        [{ text: '🚀 Book Now' }, { text: '⚙️ Status' }],
+        [{ text: '📅 Toggle Auto-Book' }, { text: '🧪 Toggle Dry Run' }],
+        [{ text: '📋 View Logs' }]
+    ],
+    resize_keyboard: true,
+    is_persistent: true
+};
+
+// Inline buttons attached to the Status card
+function getInlineControlKeyboard() {
+    return {
+        inline_keyboard: [
+            [
+                { text: '🚀 Run Booking Now', callback_data: 'cmd_booknow' },
+                { text: '🔄 Refresh Status', callback_data: 'cmd_status' }
+            ],
+            [
+                { text: state.enabled ? '🟢 Auto-Book: ON' : '🔴 Auto-Book: OFF', callback_data: 'cmd_toggle' },
+                { text: state.dryRun ? '🧪 Dry Run: ON' : '🚀 Mode: LIVE', callback_data: 'cmd_dryrun' }
+            ],
+            [
+                { text: '📋 View Activity Logs', callback_data: 'cmd_logs' }
+            ]
+        ]
+    };
+}
 
 async function notifyUser(text, screenshotBuffer = null) {
     addLog(text);
@@ -112,7 +154,10 @@ async function notifyUser(text, screenshotBuffer = null) {
         if (screenshotBuffer) {
             await bot.sendPhoto(state.chatId, screenshotBuffer, { caption: `🔔 ${text}` });
         } else {
-            await bot.sendMessage(state.chatId, `🔔 *BICF Seat Booker*\n${text}`, { parse_mode: 'Markdown' });
+            await bot.sendMessage(state.chatId, `🔔 *BICF Seat Booker*\n${text}`, {
+                parse_mode: 'Markdown',
+                reply_markup: MAIN_REPLY_KEYBOARD
+            });
         }
     } catch (err) {
         console.error('Telegram notification error:', err.message);
@@ -125,10 +170,6 @@ async function notifyUser(text, screenshotBuffer = null) {
 
 let isJobRunning = false;
 
-/**
- * Runs the complete booking job across all configured slots.
- * @param {string} reason - 'scheduled' | 'manual'
- */
 async function startJob(reason = 'manual') {
     if (isJobRunning) {
         await notifyUser('⚠️ A booking job is already running.');
@@ -136,7 +177,7 @@ async function startJob(reason = 'manual') {
     }
 
     if (!state.user || !state.pass) {
-        await notifyUser('⚠️ UniMi credentials are not set! Use `/setcreds <email> <password>` first.');
+        await notifyUser('⚠️ UniMi credentials are not set! Send:\n`/setcreds name.surname@studenti.unimi.it yourpassword`');
         return;
     }
 
@@ -187,7 +228,6 @@ async function startJob(reason = 'manual') {
         const calendarUrl = `${PORTAL}/prenota/calendario/${state.service}/${state.area}`;
         await page.goto(calendarUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
 
-        // Finish helper (mirrors finish() in content.js)
         const finishJob = async () => {
             const ok = job.results.filter(r => r.ok).map(r => r.label);
             const bad = job.results.filter(r => !r.ok).map(r => `${r.label} (${r.why})`);
@@ -205,7 +245,6 @@ async function startJob(reason = 'manual') {
             setJob({ phase: 'done' });
         };
 
-        // Advance to next slot helper (mirrors nextSlot() in content.js)
         const nextSlot = async (result) => {
             job.results.push(result);
             const nextIndex = job.i + 1;
@@ -218,7 +257,6 @@ async function startJob(reason = 'manual') {
             await page.goto(calendarUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
         };
 
-        // Main 500ms polling loop (mirrors setInterval(tick, 500) in content.js)
         while (job.phase !== 'done') {
             await sleep(500);
 
@@ -230,12 +268,10 @@ async function startJob(reason = 'manual') {
                 }
 
                 const label = `${slot.start} for ${slot.hours}h`;
-                // If triggered manually after deadline, give it giveUpAfterMin from now; otherwise use bookAt + giveUpAfterMin
                 const baseBookTime = isManual ? Date.now() : atTimeMs(state.bookAt);
                 const deadline = (isManual ? job.phaseSince : baseBookTime) + state.giveUpAfterMin * 60000;
                 const url = page.url();
 
-                // Inspect DOM state just like content.js
                 const domState = await page.evaluate(() => {
                     const challenge = [...document.querySelectorAll('iframe[src*="recaptcha/api2/bframe"]')].some(
                         f => f.getBoundingClientRect().height > 100 &&
@@ -246,7 +282,6 @@ async function startJob(reason = 'manual') {
                     return { challenge };
                 }).catch(() => ({ challenge: false }));
 
-                // Check if Google is showing a picture challenge
                 if (domState.challenge && !job.captchaWarned) {
                     setJob({ captchaWarned: true });
                     const shot = await page.screenshot().catch(() => null);
@@ -258,7 +293,6 @@ async function startJob(reason = 'manual') {
                     continue;
                 }
 
-                // Stuck too long in one phase (> 180s): reload calendar
                 if (
                     !['waiting', 'done'].includes(job.phase) &&
                     !domState.challenge &&
@@ -275,9 +309,7 @@ async function startJob(reason = 'manual') {
                     continue;
                 }
 
-                // ------------------------------------------------------------
-                // 1. UniMi CAS Login Page (/cas.unimi.it/)
-                // ------------------------------------------------------------
+                // 1. UniMi CAS Login Page
                 if (/cas\.unimi\.it/.test(url)) {
                     const hasLoginInputs = await page.evaluate(() => {
                         return !!(document.querySelector('#username') && document.querySelector('#password'));
@@ -297,7 +329,6 @@ async function startJob(reason = 'manual') {
                         continue;
                     }
 
-                    // Only ever one automatic login attempt to avoid locking the account
                     setJob({ loginTried: true, phase: 'login' });
                     addLog('Logging in to UniMi');
 
@@ -337,19 +368,14 @@ async function startJob(reason = 'manual') {
                     continue;
                 }
 
-                // ------------------------------------------------------------
                 // 2. Portal Home after login: Redirect to Calendar
-                // ------------------------------------------------------------
                 if (!/\/prenota\//.test(url)) {
                     await page.goto(calendarUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
                     continue;
                 }
 
-                // ------------------------------------------------------------
                 // 3. Calendar Page: Wait for 07:00, pick duration, day & slot
-                // ------------------------------------------------------------
                 if (/\/prenota\/calendario\//.test(url)) {
-                    // Wait until 07:00 (unless triggered via /booknow after 07:00)
                     if (!isManual && Date.now() < atTimeMs(state.bookAt)) {
                         if (job.phase !== 'waiting') {
                             addLog(`Logged in, waiting for ${state.bookAt}`);
@@ -358,7 +384,6 @@ async function startJob(reason = 'manual') {
                         continue;
                     }
 
-                    // Fresh reload right at 07:00:00
                     if (job.phase === 'waiting') {
                         setJob({ phase: 'start' });
                         await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
@@ -376,7 +401,6 @@ async function startJob(reason = 'manual') {
                     const wantSeconds = String(slot.hours * 3600);
 
                     if (job.phase !== 'day') {
-                        // Set #durata if needed
                         const changedDur = await page.evaluate((want) => {
                             const dur = document.querySelector('#durata');
                             if (dur && dur.value !== want) {
@@ -391,7 +415,6 @@ async function startJob(reason = 'manual') {
                             await sleep(1500);
                         }
 
-                        // Click today's day cell in the calendar
                         const dayNum = new Date().getDate();
                         const clickedDay = await page.evaluate((day) => {
                             const visible = el => !!(el && el.offsetParent !== null);
@@ -403,7 +426,7 @@ async function startJob(reason = 'manual') {
                             return true;
                         }, dayNum).catch(() => false);
 
-                        if (!clickedDay) continue; // Calendar still loading
+                        if (!clickedDay) continue;
                         setJob({ phase: 'day', tries: (job.tries || 0) + 1 });
                         continue;
                     }
@@ -452,9 +475,7 @@ async function startJob(reason = 'manual') {
                     continue;
                 }
 
-                // ------------------------------------------------------------
                 // 4. "Insert your data" (/prenota/dati)
-                // ------------------------------------------------------------
                 if (/\/prenota\/dati/.test(url)) {
                     if (job.dryRun) {
                         addLog(`[Dry run] reached the details step for ${label}; stopping before the seat is held`);
@@ -481,9 +502,7 @@ async function startJob(reason = 'manual') {
                     continue;
                 }
 
-                // ------------------------------------------------------------
-                // 5. Summary (/prenota/riepilogo) - Wait for hold & press Confirm
-                // ------------------------------------------------------------
+                // 5. Summary (/prenota/riepilogo)
                 if (/\/prenota\/riepilogo/i.test(url)) {
                     if (job.phase === 'confirming') continue;
 
@@ -506,9 +525,7 @@ async function startJob(reason = 'manual') {
                     continue;
                 }
 
-                // ------------------------------------------------------------
                 // 6. Done Page (/prenota/confirmed)
-                // ------------------------------------------------------------
                 if (/\/prenota\/confirmed/i.test(url)) {
                     addLog(`Booked ${label}`);
                     await nextSlot({ label, ok: true });
@@ -551,28 +568,142 @@ cron.schedule('* * * * *', () => {
 });
 
 // ============================================================================
-// 5. TELEGRAM COMMAND HANDLERS (Mirrors options.html / options.js controls)
+// 5. HELPER FUNCTIONS FOR GUI RESPONSES
+// ============================================================================
+
+function buildStatusText() {
+    const slotList = state.slots.map(s => `• \`${s.start}\` for \`${s.hours}h\``).join('\n');
+    return (
+        `⚙️ *BICF Seat Booker Control Panel*\n\n` +
+        `• *Auto-Book Enabled:* ${state.enabled ? '🟢 Yes' : '🔴 No'}\n` +
+        `• *Open & Login At:* \`${state.openAt}\` (Italian time)\n` +
+        `• *Booking Opens At:* \`${state.bookAt}\` (Italian time)\n` +
+        `• *Give Up After:* \`${state.giveUpAfterMin} min\`\n` +
+        `• *Area / Service:* \`Area ${state.area} / Service ${state.service} (BICF 1° Piano)\`\n` +
+        `• *Booking Mode:* ${state.dryRun ? '🧪 DRY RUN (Test only)' : '🚀 LIVE (Books real seat)'}\n` +
+        `• *UniMi User:* \`${state.user || 'Not set'}\`\n` +
+        `• *UniMi Pass:* \`${state.pass ? '••••••••' : 'Not set'}\`\n\n` +
+        `*Configured Slots:*\n${slotList}`
+    );
+}
+
+function sendStatusPanel(chatId) {
+    state.chatId = String(chatId);
+    saveConfig(state);
+    bot.sendMessage(chatId, buildStatusText(), {
+        parse_mode: 'Markdown',
+        reply_markup: getInlineControlKeyboard()
+    });
+}
+
+function sendLogs(chatId) {
+    const recent = (state.logs || []).slice(-15).reverse().join('\n') || 'No activity yet.';
+    bot.sendMessage(chatId, `📋 *Recent Activity Logs:*\n\`\`\`\n${recent}\n\`\`\``, {
+        parse_mode: 'Markdown',
+        reply_markup: MAIN_REPLY_KEYBOARD
+    });
+}
+
+// ============================================================================
+// 6. TELEGRAM COMMANDS & GUI BUTTON HANDLERS
 // ============================================================================
 
 bot.onText(/\/start/, (msg) => {
     state.chatId = String(msg.chat.id);
     saveConfig(state);
 
-    const text =
+    const welcomeText =
         `📚 *BICF Seat Booker (UniMi Cloud Bot)*\n` +
         `Books *Biblioteca BICF, 1° Piano Last Minute* automatically every morning.\n\n` +
-        `✅ Your Telegram Chat ID (\`${state.chatId}\`) is linked!\n\n` +
-        `*Commands:*\n` +
-        `• \`/setcreds <email> <password>\` — Set your UniMi login\n` +
-        `• \`/setslots 13:00 1, 14:00 6\` — Set slots (start & hours)\n` +
-        `• \`/settimes <openAt> <bookAt>\` — e.g. \`/settimes 06:55 07:00\`\n` +
-        `• \`/dryrun\` — Toggle dry-run mode on/off\n` +
-        `• \`/toggle\` — Enable/disable daily automatic booking\n` +
-        `• \`/booknow\` — Run the booking job right now\n` +
-        `• \`/status\` — View current configuration\n` +
-        `• \`/logs\` — View recent activity logs`;
+        `✅ Your Telegram Chat ID (\`${state.chatId}\`) is linked!\n` +
+        `👇 Use the *Menu button* or the *clickable buttons below* to control your bot without typing!`;
 
-    bot.sendMessage(msg.chat.id, text, { parse_mode: 'Markdown' });
+    bot.sendMessage(msg.chat.id, welcomeText, {
+        parse_mode: 'Markdown',
+        reply_markup: MAIN_REPLY_KEYBOARD
+    }).then(() => {
+        sendStatusPanel(msg.chat.id);
+    });
+});
+
+// Handle bottom Reply Keyboard button taps
+bot.on('message', (msg) => {
+    if (!msg.text || msg.text.startsWith('/')) return;
+
+    const chatId = msg.chat.id;
+    state.chatId = String(chatId);
+
+    switch (msg.text.trim()) {
+        case '🚀 Book Now':
+            saveConfig(state);
+            startJob('manual');
+            break;
+        case '⚙️ Status':
+            sendStatusPanel(chatId);
+            break;
+        case '📅 Toggle Auto-Book':
+            state.enabled = !state.enabled;
+            saveConfig(state);
+            bot.sendMessage(
+                chatId,
+                `📅 Daily automatic booking is now *${state.enabled ? '🟢 ENABLED' : '🔴 DISABLED'}*.`,
+                { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
+            );
+            break;
+        case '🧪 Toggle Dry Run':
+            state.dryRun = !state.dryRun;
+            saveConfig(state);
+            bot.sendMessage(
+                chatId,
+                `🧪 Dry run mode is now *${state.dryRun ? 'ON (stops before holding seat)' : 'OFF (books for real)'}*.`,
+                { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
+            );
+            break;
+        case '📋 View Logs':
+            sendLogs(chatId);
+            break;
+    }
+});
+
+// Handle Inline Button clicks on the Status Card
+bot.on('callback_query', async (query) => {
+    const chatId = query.message.chat.id;
+    const messageId = query.message.message_id;
+    state.chatId = String(chatId);
+
+    if (query.data === 'cmd_booknow') {
+        await bot.answerCallbackQuery(query.id, { text: '🚀 Starting booking job...' });
+        startJob('manual');
+        return;
+    }
+
+    if (query.data === 'cmd_toggle') {
+        state.enabled = !state.enabled;
+        saveConfig(state);
+        await bot.answerCallbackQuery(query.id, {
+            text: `Auto-Book: ${state.enabled ? 'ENABLED' : 'DISABLED'}`
+        });
+    } else if (query.data === 'cmd_dryrun') {
+        state.dryRun = !state.dryRun;
+        saveConfig(state);
+        await bot.answerCallbackQuery(query.id, {
+            text: `Dry Run: ${state.dryRun ? 'ON' : 'OFF (Live)'}`
+        });
+    } else if (query.data === 'cmd_status') {
+        await bot.answerCallbackQuery(query.id, { text: 'Status refreshed!' });
+    } else if (query.data === 'cmd_logs') {
+        await bot.answerCallbackQuery(query.id);
+        sendLogs(chatId);
+        return;
+    }
+
+    // Update the inline status message in-place
+    bot.editMessageText(buildStatusText(), {
+        chat_id: chatId,
+        message_id: messageId,
+        parse_mode: 'Markdown',
+        reply_markup: getInlineControlKeyboard()
+    }).catch(() => {});
 });
 
 // /setcreds name.surname@studenti.unimi.it password
@@ -582,13 +713,12 @@ bot.onText(/\/setcreds (\S+)\s+(.+)/, (msg, match) => {
     state.pass = match[2].trim();
     saveConfig(state);
 
-    // Delete message containing password for security
     bot.deleteMessage(msg.chat.id, msg.message_id).catch(() => {});
 
     bot.sendMessage(
         msg.chat.id,
         `✅ UniMi credentials saved for \`${state.user}\`.\n_(Your password message was deleted for privacy)_`,
-        { parse_mode: 'Markdown' }
+        { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
     );
 });
 
@@ -618,7 +748,10 @@ bot.onText(/\/setslots (.+)/, (msg, match) => {
     saveConfig(state);
 
     const formatted = state.slots.map(s => `${s.start} for ${s.hours}h`).join(', ');
-    bot.sendMessage(msg.chat.id, `✅ Slots updated:\n\`${formatted}\``, { parse_mode: 'Markdown' });
+    bot.sendMessage(msg.chat.id, `✅ Slots updated:\n\`${formatted}\``, {
+        parse_mode: 'Markdown',
+        reply_markup: MAIN_REPLY_KEYBOARD
+    });
 });
 
 // /settimes 06:55 07:00
@@ -629,7 +762,7 @@ bot.onText(/\/settimes (\d{2}:\d{2})\s+(\d{2}:\d{2})/, (msg, match) => {
     bot.sendMessage(
         msg.chat.id,
         `⏰ Schedule updated:\n• Open & Log in at: \`${state.openAt}\`\n• Book at: \`${state.bookAt}\` (Europe/Rome)`,
-        { parse_mode: 'Markdown' }
+        { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
     );
 });
 
@@ -640,7 +773,7 @@ bot.onText(/\/dryrun/, (msg) => {
     bot.sendMessage(
         msg.chat.id,
         `🧪 Dry run mode is now *${state.dryRun ? 'ON (stops before holding seat)' : 'OFF (books for real)'}*.`,
-        { parse_mode: 'Markdown' }
+        { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
     );
 });
 
@@ -651,35 +784,18 @@ bot.onText(/\/toggle/, (msg) => {
     bot.sendMessage(
         msg.chat.id,
         `📅 Daily automatic booking is now *${state.enabled ? '🟢 ENABLED' : '🔴 DISABLED'}*.`,
-        { parse_mode: 'Markdown' }
+        { parse_mode: 'Markdown', reply_markup: MAIN_REPLY_KEYBOARD }
     );
 });
 
 // /status
 bot.onText(/\/status/, (msg) => {
-    state.chatId = String(msg.chat.id);
-    saveConfig(state);
-
-    const slotList = state.slots.map(s => `• \`${s.start}\` for \`${s.hours}h\``).join('\n');
-    const statusText =
-        `⚙️ *BICF Seat Booker Status*\n\n` +
-        `• *Auto-Book Enabled:* ${state.enabled ? '🟢 Yes' : '🔴 No'}\n` +
-        `• *Open & Login At:* \`${state.openAt}\` (Italian time)\n` +
-        `• *Booking Opens At:* \`${state.bookAt}\` (Italian time)\n` +
-        `• *Give Up After:* \`${state.giveUpAfterMin} min\`\n` +
-        `• *Area / Service:* \`Area ${state.area} / Service ${state.service} (BICF 1° Piano)\`\n` +
-        `• *Dry Run Mode:* ${state.dryRun ? '🧪 ON' : '🚀 OFF (Live)'}\n` +
-        `• *UniMi User:* \`${state.user || 'Not set'}\`\n` +
-        `• *UniMi Pass:* \`${state.pass ? '••••••••' : 'Not set'}\`\n\n` +
-        `*Configured Slots:*\n${slotList}`;
-
-    bot.sendMessage(msg.chat.id, statusText, { parse_mode: 'Markdown' });
+    sendStatusPanel(msg.chat.id);
 });
 
 // /logs
 bot.onText(/\/logs/, (msg) => {
-    const recent = (state.logs || []).slice(-15).reverse().join('\n') || 'No activity yet.';
-    bot.sendMessage(msg.chat.id, `📋 *Recent Activity Logs:*\n\`\`\`\n${recent}\n\`\`\``, { parse_mode: 'Markdown' });
+    sendLogs(msg.chat.id);
 });
 
 // /booknow
