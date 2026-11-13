@@ -23,10 +23,10 @@ process.env.TZ = 'Europe/Rome';
 // 0. CLOUD KEEP-ALIVE HTTP SERVER (For Render / Koyeb / Railway)
 // ============================================================================
 const PORT = process.env.PORT || 3000;
-http.createServer((req, res) => {
+const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end('BICF Seat Booker Bot is awake and running!\n');
-}).listen(PORT, () => {
+}).listen(PORT, '0.0.0.0', () => {
     console.log(`🌐 Health-check server listening on port ${PORT}`);
 });
 
@@ -1155,5 +1155,17 @@ bot.onText(/\/booknow/, (msg) => {
     saveConfig(state);
     startJob('manual');
 });
+
+// Graceful shutdown for Render zero-downtime deployments
+const shutdown = async (signal) => {
+    console.log(`Received ${signal}, shutting down gracefully...`);
+    try {
+        await bot.stopPolling();
+    } catch (_) {}
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000);
+};
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
 console.log('🤖 BICF Seat Booker (UniMi) Telegram Bot is running (Timezone: Europe/Rome)...');
